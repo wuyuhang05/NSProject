@@ -1,0 +1,3 @@
+-r requirements.txt
+# Install PyTorch matching your CUDA driver (e.g., CUDA 12.x / 13.x for RTX 4090)
+torch>=2.4
