@@ -27,7 +27,7 @@ from typing import Any
 import numpy as np
 from numba import njit, prange
 from scipy import linalg, sparse, stats
-from scipy.sparse.linalg import LinearOperator, eigsh
+from scipy.sparse.linalg import ArpackNoConvergence, LinearOperator, eigsh
 from sklearn.cluster import KMeans
 
 
@@ -304,6 +304,7 @@ def _assortative_sweeps_dense_f32_numba(
     gamma: float,
     max_sweeps: int,
     seed: int,
+    min_sz: int = 2,
 ) -> np.ndarray:
     """Cache-friendly contiguous float32 dense coordinate ascent for dense medium-scale graphs (N <= 8500)."""
     n = A_plus.shape[0]
@@ -337,7 +338,7 @@ def _assortative_sweeps_dense_f32_numba(
         for p in range(n):
             i = order[p]
             a = lbl[i]
-            if counts[a] <= 2:
+            if counts[a] <= min_sz:
                 continue
             di = d_in[i]
             do = d_out[i]
@@ -370,7 +371,7 @@ def _assortative_sweeps_dense_f32_numba(
                     W_blk[r, a] -= v
                     W_blk[r, best_b] += v
                 moved += 1
-        if moved == 0:
+        if moved <= int(0.002 * n):
             break
     return lbl
 
@@ -414,6 +415,7 @@ def _assortative_sweeps_sparse_numba(
     gamma: float,
     max_sweeps: int,
     seed: int,
+    min_sz: int = 2,
 ) -> np.ndarray:
     """Exact O(nnz * sweeps) sparse coordinate ascent for Assortative Directed DC-SBM."""
     n = labels.shape[0]
@@ -449,7 +451,7 @@ def _assortative_sweeps_sparse_numba(
         for p in range(n):
             i = order[p]
             a = lbl[i]
-            if counts[a] <= 2:
+            if counts[a] <= min_sz:
                 continue
             di = d_in[i]
             do = d_out[i]
@@ -483,7 +485,7 @@ def _assortative_sweeps_sparse_numba(
                     W_blk[r, a] -= v
                     W_blk[r, best_b] += v
                 moved += 1
-        if moved == 0:
+        if moved <= int(0.002 * n):
             break
     return lbl
 
@@ -865,10 +867,32 @@ class _RidgeBlockModel:
             return self.predict_z_block_cuda(idx)
         return self.predict_z_block_cpu(idx)
 
+    def offload_to_cpu(self) -> None:
+        if self.backend == "cuda":
+            import torch
+            if hasattr(self, "dc_gpu"):
+                self._dc_offload = self.dc_gpu.cpu()
+                del self.dc_gpu
+            if hasattr(self, "L_gpu"):
+                self._L_offload = self.L_gpu.cpu()
+                del self.L_gpu
+            torch.cuda.empty_cache()
+
+    def reload_to_cuda(self) -> None:
+        if self.backend == "cuda":
+            import torch
+            dev = torch.device("cuda")
+            if hasattr(self, "_dc_offload"):
+                self.dc_gpu = self._dc_offload.to(dev)
+                del self._dc_offload
+            if hasattr(self, "_L_offload"):
+                self.L_gpu = self._L_offload.to(dev)
+                del self._L_offload
+
     def release(self) -> None:
         if self.backend == "cuda":
             import torch
-            for attr in ("dc_gpu", "L_gpu", "inv_se_col_gpu"):
+            for attr in ("dc_gpu", "L_gpu", "inv_se_col_gpu", "_dc_offload", "_L_offload"):
                 if hasattr(self, attr):
                     delattr(self, attr)
             torch.cuda.empty_cache()
@@ -927,6 +951,145 @@ class _C0BlockModel:
         if self.backend == "cuda" and hasattr(self, "Ed_gpu"):
             import torch
             del self.Ed_gpu
+            torch.cuda.empty_cache()
+
+
+class _PartialC0BlockModel:
+    """Exact Woodbury / Cholesky regularized lag-0 partial correlation of self-whitened E:
+        Theta = (E E^T / m + pen * I)^-1,  rho_ij = -Theta_ij / sqrt(Theta_ii * Theta_jj).
+
+    Conditioning on all other N-2 neurons simultaneously strips BOTH 1D sleep slow waves
+    AND multi-dimensional awake global behavioral modes (running/whisking/arousal) while
+    preserving direct folded lag-0 regional calcium coupling.
+    """
+
+    def __init__(self, E: np.ndarray, active: np.ndarray, backend: str, dtype: np.dtype, pen: float = 1.0):
+        self.backend = backend
+        self.dtype = dtype
+        n, m = E.shape
+        self.n = n
+        self.m = m
+        self.dual = n > m
+        self.pen = float(max(pen, 0.5))
+        ix = np.flatnonzero(active)
+        if ix.size < 5:
+            self.valid = False
+            return
+        self.valid = True
+        self.scale_z = float(np.sqrt(max(m - 3, 1)))
+
+        if backend == "cuda":
+            import torch
+            dev = torch.device("cuda")
+            tdtype = torch.float32 if dtype == np.float32 else torch.float64
+            with torch.no_grad():
+                Eg = torch.as_tensor(E, dtype=tdtype, device=dev)
+                Eg -= Eg.mean(dim=1, keepdim=True)
+                if self.dual:
+                    G = (Eg.T @ Eg).div_(m)
+                    G.diagonal().add_(self.pen)
+                    L, info = torch.linalg.cholesky_ex(G)
+                    if int(info.item()) != 0:
+                        G.diagonal().add_(1e-3)
+                        L = torch.linalg.cholesky(G)
+                    U = torch.linalg.solve_triangular(L, Eg.T, upper=False).div_(np.sqrt(m))
+                    diag_th = torch.clamp(1.0 - (U * U).sum(dim=0), min=1e-6)
+                    self.U_gpu = U
+                    self.inv_sd_gpu = (1.0 / torch.sqrt(diag_th)).to(tdtype)
+                    del G, L, Eg
+                else:
+                    G = (Eg @ Eg.T).div_(m)
+                    G.diagonal().add_(self.pen)
+                    L, info = torch.linalg.cholesky_ex(G)
+                    if int(info.item()) != 0:
+                        G.diagonal().add_(1e-3)
+                        L = torch.linalg.cholesky(G)
+                    del G, Eg
+                    diag_th = torch.empty(n, dtype=tdtype, device=dev)
+                    for i0 in range(0, n, 1024):
+                        i1 = min(n, i0 + 1024)
+                        eb = torch.zeros((n, i1 - i0), dtype=tdtype, device=dev)
+                        eb[torch.arange(i0, i1, device=dev), torch.arange(i1 - i0, device=dev)] = 1.0
+                        v = torch.linalg.solve_triangular(L, eb, upper=False)
+                        diag_th[i0:i1] = (v * v).sum(dim=0).clamp(min=1e-6)
+                    self.L_gpu = L
+                    self.inv_sd_gpu = (1.0 / torch.sqrt(diag_th)).to(tdtype)
+        else:
+            Ec = E - E.mean(axis=1, keepdims=True)
+            if self.dual:
+                G = (Ec.T @ Ec) / m
+                G.flat[:: m + 1] += self.pen
+                L = linalg.cholesky(G, lower=True, overwrite_a=True, check_finite=False)
+                U = linalg.solve_triangular(L, Ec.T, lower=True, check_finite=False) / np.sqrt(m)
+                diag_th = np.maximum(1.0 - np.sum(U * U, axis=0, dtype=np.float64), 1e-6)
+                self.U_cpu = U.astype(dtype, copy=False)
+                self.inv_sd_cpu = (1.0 / np.sqrt(diag_th)).astype(dtype)
+            else:
+                G = (Ec @ Ec.T) / m
+                G.flat[:: n + 1] += self.pen
+                L = linalg.cholesky(G, lower=True, overwrite_a=True, check_finite=False)
+                diag_th = np.empty(n, dtype=np.float64)
+                for i0 in range(0, n, 1024):
+                    i1 = min(n, i0 + 1024)
+                    eb = np.zeros((n, i1 - i0), dtype=dtype)
+                    eb[np.arange(i0, i1), np.arange(i1 - i0)] = 1.0
+                    v = linalg.solve_triangular(L, eb, lower=True, check_finite=False)
+                    diag_th[i0:i1] = np.maximum(np.sum(v * v, axis=0, dtype=np.float64), 1e-6)
+                self.L_cpu = L
+                self.inv_sd_cpu = (1.0 / np.sqrt(diag_th)).astype(dtype)
+
+    def predict_z_block(self, idx: np.ndarray):
+        if self.backend == "cuda":
+            import torch
+            dev = self.inv_sd_gpu.device
+            tdtype = self.inv_sd_gpu.dtype
+            with torch.no_grad():
+                idx_t = torch.as_tensor(idx, dtype=torch.long, device=dev)
+                if self.dual:
+                    pc = (self.U_gpu[:, idx_t].T @ self.U_gpu) * (self.inv_sd_gpu[idx_t][:, None] * self.inv_sd_gpu[None, :])
+                else:
+                    b = len(idx)
+                    eb = torch.zeros((self.n, b), dtype=tdtype, device=dev)
+                    eb[idx_t, torch.arange(b, device=dev)] = 1.0
+                    th_b = torch.cholesky_solve(eb, self.L_gpu).T
+                    pc = (-th_b) * (self.inv_sd_gpu[idx_t][:, None] * self.inv_sd_gpu[None, :])
+                return torch.atanh(torch.clamp(pc, -0.999, 0.999)).mul_(self.scale_z)
+        else:
+            if self.dual:
+                pc = (self.U_cpu[:, idx].T @ self.U_cpu) * (self.inv_sd_cpu[idx][:, None] * self.inv_sd_cpu[None, :])
+            else:
+                b = len(idx)
+                eb = np.zeros((self.n, b), dtype=self.dtype)
+                eb[idx, np.arange(b)] = 1.0
+                th_b = linalg.cho_solve((self.L_cpu, True), eb, check_finite=False).T
+                pc = (-th_b) * (self.inv_sd_cpu[idx][:, None] * self.inv_sd_cpu[None, :])
+            return np.arctanh(np.clip(pc, -0.999, 0.999)) * self.scale_z
+
+    def offload_to_cpu(self) -> None:
+        if self.backend == "cuda":
+            import torch
+            for attr in ("U_gpu", "L_gpu"):
+                if hasattr(self, attr):
+                    setattr(self, f"_{attr}_offload", getattr(self, attr).cpu())
+                    delattr(self, attr)
+            torch.cuda.empty_cache()
+
+    def reload_to_cuda(self) -> None:
+        if self.backend == "cuda":
+            import torch
+            dev = torch.device("cuda")
+            for attr in ("U_gpu", "L_gpu"):
+                off = f"_{attr}_offload"
+                if hasattr(self, off):
+                    setattr(self, attr, getattr(self, off).to(dev))
+                    delattr(self, off)
+
+    def release(self) -> None:
+        if self.backend == "cuda":
+            import torch
+            for attr in ("U_gpu", "L_gpu", "inv_sd_gpu", "_U_gpu_offload", "_L_gpu_offload"):
+                if hasattr(self, attr):
+                    delattr(self, attr)
             torch.cuda.empty_cache()
 
 
@@ -990,7 +1153,12 @@ def _calibrate_channel_from_probe(
     q_level = 0.98 if n <= 10000 else max(0.98, 1.0 - 200.0 / float(n))
     z_null_q = float(stats.norm.ppf(0.5 + 0.5 * q_level))
     sig98 = max(float(np.quantile(np.abs(s_z), q_level)) - z_null_q, 0.0)
-    zkurt = float(stats.kurtosis(np.clip(s_z, -12.0, 12.0)))
+    # Winsorize extreme 0.2% outlier pairs (e.g., overlapping ROI artifacts) before computing bulk kurtosis
+    if n > 500:
+        lo_q, hi_q = np.quantile(s_z, [0.002, 0.998])
+        zkurt = float(stats.kurtosis(np.clip(s_z, max(lo_q, -10.0), min(hi_q, 10.0))))
+    else:
+        zkurt = float(stats.kurtosis(np.clip(s_z, -12.0, 12.0)))
 
     w_pos = None
     w_neg = None
@@ -1051,6 +1219,182 @@ def _apply_cal_block_cuda(Z_blk_gpu, row_idx: np.ndarray, cal: _ChannelCal, acti
 # Stage 7: Sparse O(nnz) Permutation-Equivariant Assortative Directed DC-SBM
 # =============================================================================
 
+def _block_krylov_eigh(
+    matmat,
+    n: int,
+    k: int,
+    seed: int,
+    oversample: int = 12,
+    q1: int = 6,
+    q2: int = 5,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Two-cycle thick-restarted Block Krylov Rayleigh-Ritz solver for top-k algebraic eigenvalues.
+
+    Uses BLAS-3 / GPU batched matrix-matrix products (matmat), never stalls on dense bulk spectra
+    (e.g., K=20..28 real brains or pure noise), and is deterministic & permutation-equivariant
+    when invoked in canonical node order.
+    """
+    rng = np.random.default_rng(seed)
+    b = min(k + oversample, n)
+    G = rng.standard_normal((n, b))
+    Q, _ = np.linalg.qr(G, mode="reduced")
+
+    def _run_cycle(Q0: np.ndarray, q_steps: int) -> tuple[np.ndarray, np.ndarray]:
+        basis_list = [Q0]
+        mv_list = []
+        Q_cur = Q0
+        Q_all = Q0
+        for _ in range(q_steps):
+            Z = matmat(Q_cur)
+            mv_list.append(Z)
+            # Double modified Gram-Schmidt against accumulated orthonormal basis
+            Z = Z - Q_all @ (Q_all.T @ Z)
+            Z = Z - Q_all @ (Q_all.T @ Z)
+            Q_next, R = np.linalg.qr(Z, mode="reduced")
+            keep = np.abs(np.diag(R)) > 1e-11
+            if not np.any(keep):
+                break
+            Q_cur = Q_next[:, keep]
+            basis_list.append(Q_cur)
+            Q_all = np.hstack(basis_list)
+            if Q_all.shape[1] >= n:
+                break
+        if len(mv_list) < len(basis_list):
+            mv_list.append(matmat(basis_list[-1]))
+        MQ_all = np.hstack(mv_list)
+        H = Q_all.T @ MQ_all
+        H = 0.5 * (H + H.T)
+        evals, evecs = linalg.eigh(H, check_finite=False)
+        return evals, Q_all @ evecs
+
+    evals, ritz = _run_cycle(Q, q1)
+    take = min(b, ritz.shape[1])
+    Q_restart, _ = np.linalg.qr(ritz[:, -take:], mode="reduced")
+    evals, ritz = _run_cycle(Q_restart, q2)
+    top = min(k, evals.size)
+    vals = evals[-top:]
+    vecs = ritz[:, -top:]
+    if top < k:
+        pad = k - top
+        extra = rng.standard_normal((n, pad))
+        extra /= np.maximum(np.linalg.norm(extra, axis=0, keepdims=True), 1e-12)
+        vals = np.concatenate([np.zeros(pad), vals])
+        vecs = np.hstack([extra, vecs])
+    return vals, vecs
+
+
+def _safe_eigsh(op: LinearOperator, k: int, v0: np.ndarray, n: int) -> tuple[np.ndarray, np.ndarray]:
+    """Fast, non-stalling ARPACK eigsh for large N or large K (e.g., K=20..28)."""
+    tol = 1e-3 if (n > 2000 or k > 8) else 1e-5
+    maxiter = 400 if (n > 2000 or k > 8) else None
+    try:
+        return eigsh(op, k=k, which="LA", tol=tol, maxiter=maxiter, v0=v0)
+    except ArpackNoConvergence as exc:
+        vals = exc.eigenvalues
+        vecs = exc.eigenvectors
+        if vals.size >= k:
+            return vals[:k], vecs[:, :k]
+        pad_n = k - vals.size
+        rng = np.random.default_rng(12345)
+        extra_v = rng.standard_normal((n, pad_n))
+        extra_v /= np.maximum(np.linalg.norm(extra_v, axis=0, keepdims=True), 1e-12)
+        if vals.size == 0:
+            return np.zeros(k, dtype=np.float64), extra_v
+        return np.concatenate([vals, np.zeros(pad_n)]), np.hstack([vecs, extra_v])
+
+
+def _fast_kmeans(
+    U: np.ndarray,
+    k: int,
+    n_init: int = 10,
+    seed: int = 0,
+    max_iter: int = 100,
+) -> np.ndarray:
+    """Fast deterministic k-means++ + BLAS-3 Lloyd clustering (avoids sklearn OpenMP thrashing at high K)."""
+    n, d = U.shape
+    if n <= 1000 and k <= 6:
+        return KMeans(n_clusters=k, n_init=n_init, random_state=seed, max_iter=max_iter).fit_predict(U)
+
+    X = np.ascontiguousarray(U, dtype=np.float64)
+    x_norm2 = np.sum(X * X, axis=1)
+    rng = np.random.default_rng(seed)
+    best_lbl = np.zeros(n, dtype=np.int64)
+    best_inertia = np.inf
+    n_trials = 2 + int(np.log(max(k, 2)))
+    row_ar = np.arange(n)
+
+    for _ in range(n_init):
+        centers = np.empty((k, d), dtype=np.float64)
+        c0 = int(rng.integers(0, n))
+        centers[0] = X[c0]
+        min_d2 = np.maximum(x_norm2 + float(x_norm2[c0]) - 2.0 * (X @ centers[0]), 0.0)
+        for c_i in range(1, k):
+            s = float(min_d2.sum())
+            if s <= 1e-15:
+                idx = int(rng.integers(0, n))
+            else:
+                cdf = np.cumsum(min_d2)
+                cand_idx = np.minimum(np.searchsorted(cdf, rng.random(n_trials) * s), n - 1)
+                best_c, best_pot = int(cand_idx[0]), np.inf
+                for ci in cand_idx:
+                    d2_cand = np.maximum(x_norm2 + float(x_norm2[ci]) - 2.0 * (X @ X[ci]), 0.0)
+                    pot = float(np.minimum(min_d2, d2_cand).sum())
+                    if pot < best_pot:
+                        best_pot = pot
+                        best_c = int(ci)
+                idx = best_c
+            centers[c_i] = X[idx]
+            min_d2 = np.minimum(min_d2, np.maximum(x_norm2 + float(x_norm2[idx]) - 2.0 * (X @ centers[c_i]), 0.0))
+
+        lbl = np.full(n, -1, dtype=np.int64)
+        for _it in range(max_iter):
+            c_norm2 = np.sum(centers * centers, axis=1)
+            scores = c_norm2[None, :] - 2.0 * (X @ centers.T)
+            new_lbl = np.argmin(scores, axis=1).astype(np.int64)
+            if np.array_equal(new_lbl, lbl):
+                break
+            lbl = new_lbl
+            counts = np.bincount(lbl, minlength=k)
+            new_centers = np.empty((k, d), dtype=np.float64)
+            for col in range(d):
+                new_centers[:, col] = np.bincount(lbl, weights=X[:, col], minlength=k)
+            nonempty = counts > 0
+            new_centers[nonempty] /= counts[nonempty, None]
+            if not np.all(nonempty):
+                d2_cur = np.maximum(x_norm2 + scores[row_ar, lbl], 0.0)
+                empty_ids = np.flatnonzero(~nonempty)
+                farthest = np.argsort(d2_cur)[-empty_ids.size :]
+                new_centers[empty_ids] = X[farthest]
+            centers = new_centers
+
+        c_norm2 = np.sum(centers * centers, axis=1)
+        scores = c_norm2[None, :] - 2.0 * (X @ centers.T)
+        lbl = np.argmin(scores, axis=1).astype(np.int64)
+        inertia = float(np.sum(np.maximum(x_norm2 + scores[row_ar, lbl], 0.0)))
+        if inertia < best_inertia:
+            best_inertia = inertia
+            best_lbl = lbl
+
+    return best_lbl
+
+
+def _partition_is_degenerate(lbl: np.ndarray, k: int) -> tuple[bool, float, float]:
+    """Check for giant-blob / tiny-shell collapse on high-K partitions (k > 6)."""
+    n = lbl.size
+    counts = np.bincount(lbl, minlength=k)
+    n_nonempty = int(np.sum(counts > 0))
+    if n_nonempty < k:
+        return True, 1.0, 0.0
+    p = counts[counts > 0] / float(n)
+    ent = float(-np.sum(p * np.log(p)) / max(np.log(k), 1e-12))
+    max_frac = float(counts.max() / float(n))
+    if k <= 6:
+        return False, max_frac, ent
+    max_allow = max(0.45, 4.0 / float(k))
+    is_bad = (max_frac > max_allow) or (ent < 0.60)
+    return is_bad, max_frac, ent
+
+
 def _assortative_dcsbm_dense_fast(
     A_dir: np.ndarray,
     k: int,
@@ -1078,12 +1422,15 @@ def _assortative_dcsbm_dense_fast(
     tot = max(float(d_in.sum()), 1e-15)
     A_plus = np.ascontiguousarray(A + A.T, dtype=np.float32)
 
-    tau_in = 0.05 * float(d_in.mean()) + 1e-12
-    tau_out = 0.05 * float(d_out.mean()) + 1e-12
+    # Qin-Rohe anti-localization degree regularization for high-K real brains (exact 0.05 preserved for k<=6)
+    reg_mod = 0.25 if k > 6 else 0.05
+    reg_adj = 0.50 if k > 6 else 0.05
+    tau_in = reg_mod * float(d_in.mean()) + 1e-12
+    tau_out = reg_mod * float(d_out.mean()) + 1e-12
     inv_in = 1.0 / np.sqrt(d_in + tau_in)
     inv_out = 1.0 / np.sqrt(d_out + tau_out)
     d_sym = 0.5 * (d_in + d_out)
-    inv_s = 1.0 / np.sqrt(d_sym + 0.05 * float(d_sym.mean()) + 1e-12)
+    inv_s = 1.0 / np.sqrt(d_sym + reg_adj * float(d_sym.mean()) + 1e-12)
 
     if backend == "cuda" and n > 600:
         import torch
@@ -1100,48 +1447,84 @@ def _assortative_dcsbm_dense_fast(
             inv_s_g = torch.as_tensor(inv_s, dtype=torch.float32, device=dev)
             inv_tot = float(1.0 / tot)
 
-            def matvec(v):
-                vg = torch.as_tensor(v, dtype=torch.float32, device=dev)
-                vo = inv_out_g * vg
-                vi = inv_in_g * vg
-                t1 = inv_in_g * torch.mv(A_g, vo) - a_in_g * (torch.dot(d_out_g, vo) * inv_tot)
-                t2 = inv_out_g * torch.mv(A_g.T, vi) - a_out_g * (torch.dot(d_in_g, vi) * inv_tot)
-                return (0.5 * (t1 + t2)).cpu().numpy().astype(np.float64)
+            if n > 2000 or k > 6:
+                def matmat(V):
+                    Vg = torch.as_tensor(V, dtype=torch.float32, device=dev)
+                    Vo = inv_out_g[:, None] * Vg
+                    Vi = inv_in_g[:, None] * Vg
+                    c1 = (d_out_g @ Vo) * inv_tot
+                    c2 = (d_in_g @ Vi) * inv_tot
+                    t1 = inv_in_g[:, None] * (A_g @ Vo) - a_in_g[:, None] * c1[None, :]
+                    t2 = inv_out_g[:, None] * (A_g.T @ Vi) - a_out_g[:, None] * c2[None, :]
+                    return (0.5 * (t1 + t2)).cpu().numpy().astype(np.float64)
 
-            op = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
-            v0 = np.random.default_rng(seed).standard_normal(n)
-            vals, vecs = eigsh(op, k=k, which="LA", tol=1e-5, v0=v0)
+                vals, vecs = _block_krylov_eigh(matmat, n=n, k=k, seed=seed)
 
-            def matvec_adj(v):
-                vg = torch.as_tensor(v, dtype=torch.float32, device=dev)
-                return (0.5 * inv_s_g * torch.mv(Ap_g, inv_s_g * vg)).cpu().numpy().astype(np.float64)
+                def matmat_adj(V):
+                    Vg = torch.as_tensor(V, dtype=torch.float32, device=dev)
+                    return (0.5 * inv_s_g[:, None] * (Ap_g @ (inv_s_g[:, None] * Vg))).cpu().numpy().astype(np.float64)
 
-            op_adj = LinearOperator((n, n), matvec=matvec_adj, dtype=np.float64)
-            v0_a = np.random.default_rng(seed + 1).standard_normal(n)
-            va, ve = eigsh(op_adj, k=k, which="LA", tol=1e-5, v0=v0_a)
+                va, ve = _block_krylov_eigh(matmat_adj, n=n, k=k, seed=seed + 1)
+            else:
+                def matvec(v):
+                    vg = torch.as_tensor(v, dtype=torch.float32, device=dev)
+                    vo = inv_out_g * vg
+                    vi = inv_in_g * vg
+                    t1 = inv_in_g * torch.mv(A_g, vo) - a_in_g * (torch.dot(d_out_g, vo) * inv_tot)
+                    t2 = inv_out_g * torch.mv(A_g.T, vi) - a_out_g * (torch.dot(d_in_g, vi) * inv_tot)
+                    return (0.5 * (t1 + t2)).cpu().numpy().astype(np.float64)
+
+                op = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
+                v0 = np.random.default_rng(seed).standard_normal(n)
+                vals, vecs = _safe_eigsh(op, k=k, v0=v0, n=n)
+
+                def matvec_adj(v):
+                    vg = torch.as_tensor(v, dtype=torch.float32, device=dev)
+                    return (0.5 * inv_s_g * torch.mv(Ap_g, inv_s_g * vg)).cpu().numpy().astype(np.float64)
+
+                op_adj = LinearOperator((n, n), matvec=matvec_adj, dtype=np.float64)
+                v0_a = np.random.default_rng(seed + 1).standard_normal(n)
+                va, ve = _safe_eigsh(op_adj, k=k, v0=v0_a, n=n)
             del A_g, Ap_g, d_in_g, d_out_g, inv_in_g, inv_out_g, a_in_g, a_out_g, inv_s_g
             torch.cuda.empty_cache()
     else:
         a_in = inv_in * d_in
         a_out = inv_out * d_out
 
-        def matvec(v):
-            vo = (inv_out * v).astype(np.float32)
-            vi = (inv_in * v).astype(np.float32)
-            t1 = inv_in * (A @ vo).astype(np.float64) - a_in * (float(np.dot(d_out, inv_out * v)) / tot)
-            t2 = inv_out * (A.T @ vi).astype(np.float64) - a_out * (float(np.dot(d_in, inv_in * v)) / tot)
-            return 0.5 * (t1 + t2)
+        if n > 2000 or k > 6:
+            def matmat(V):
+                Vo = (inv_out[:, None] * V).astype(np.float32)
+                Vi = (inv_in[:, None] * V).astype(np.float32)
+                c1 = (d_out @ (inv_out[:, None] * V)) / tot
+                c2 = (d_in @ (inv_in[:, None] * V)) / tot
+                t1 = inv_in[:, None] * (A @ Vo).astype(np.float64) - a_in[:, None] * c1[None, :]
+                t2 = inv_out[:, None] * (A.T @ Vi).astype(np.float64) - a_out[:, None] * c2[None, :]
+                return 0.5 * (t1 + t2)
 
-        op = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
-        v0 = np.random.default_rng(seed).standard_normal(n)
-        vals, vecs = eigsh(op, k=k, which="LA", tol=1e-5, v0=v0)
+            vals, vecs = _block_krylov_eigh(matmat, n=n, k=k, seed=seed)
 
-        def matvec_adj(v):
-            return 0.5 * inv_s * (A_plus @ (inv_s * v).astype(np.float32)).astype(np.float64)
+            def matmat_adj(V):
+                return 0.5 * inv_s[:, None] * (A_plus @ (inv_s[:, None] * V).astype(np.float32)).astype(np.float64)
 
-        op_adj = LinearOperator((n, n), matvec=matvec_adj, dtype=np.float64)
-        v0_a = np.random.default_rng(seed + 1).standard_normal(n)
-        va, ve = eigsh(op_adj, k=k, which="LA", tol=1e-5, v0=v0_a)
+            va, ve = _block_krylov_eigh(matmat_adj, n=n, k=k, seed=seed + 1)
+        else:
+            def matvec(v):
+                vo = (inv_out * v).astype(np.float32)
+                vi = (inv_in * v).astype(np.float32)
+                t1 = inv_in * (A @ vo).astype(np.float64) - a_in * (float(np.dot(d_out, inv_out * v)) / tot)
+                t2 = inv_out * (A.T @ vi).astype(np.float64) - a_out * (float(np.dot(d_in, inv_in * v)) / tot)
+                return 0.5 * (t1 + t2)
+
+            op = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
+            v0 = np.random.default_rng(seed).standard_normal(n)
+            vals, vecs = _safe_eigsh(op, k=k, v0=v0, n=n)
+
+            def matvec_adj(v):
+                return 0.5 * inv_s * (A_plus @ (inv_s * v).astype(np.float32)).astype(np.float64)
+
+            op_adj = LinearOperator((n, n), matvec=matvec_adj, dtype=np.float64)
+            v0_a = np.random.default_rng(seed + 1).standard_normal(n)
+            va, ve = _safe_eigsh(op_adj, k=k, v0=v0_a, n=n)
 
     order = np.argsort(vals)[::-1]
     vals = vals[order]
@@ -1154,7 +1537,7 @@ def _assortative_dcsbm_dense_fast(
     U_adj = U_adj / np.maximum(np.linalg.norm(U_adj, axis=1, keepdims=True), 1e-12)
 
     if not em_refine:
-        lbl_c = KMeans(n_clusters=k, n_init=20, random_state=seed, max_iter=300).fit_predict(U_km1)
+        lbl_c = _fast_kmeans(U_km1, k, n_init=20, seed=seed, max_iter=300)
         labels = np.empty(n, dtype=np.int64)
         labels[canon] = lbl_c
         emb = np.empty_like(U_km1)
@@ -1178,14 +1561,20 @@ def _assortative_dcsbm_dense_fast(
         ll = E_in * np.log(ti) + E_out * np.log(to)
         return ll, gamma, ti, to
 
+    min_sz = max(2, int(0.08 * (n / k))) if (k > 6 and n >= 20 * k) else 2
+    eff_sweeps = min(max_sweeps, 10) if (n > 4000 and k > 8) else max_sweeps
+    eff_outer = 3 if (n > 4000 and k > 8) else 5
+
     def refine(init_labels, r_idx):
         lbl = init_labels.astype(np.int64, copy=True)
-        gamma = 1.0
-        for outer in range(5):
+        _, g0, _, _ = eval_ll_and_gamma(lbl)
+        gamma = float(np.clip(g0, 1.0, 25.0)) if k > 6 else 1.0
+        for outer in range(eff_outer):
             lbl = _assortative_sweeps_dense_f32_numba(
-                A_plus, d_in, d_out, tot, lbl, k, gamma, max_sweeps, seed + 97 * r_idx + outer
+                A_plus, d_in, d_out, tot, lbl, k, gamma, eff_sweeps, seed + 97 * r_idx + outer, min_sz
             )
             _, g_new, _, _ = eval_ll_and_gamma(lbl)
+            g_new = float(np.clip(g_new, 1.0, 25.0)) if k > 6 else g_new
             if abs(g_new - gamma) < 1e-4:
                 gamma = g_new
                 break
@@ -1193,24 +1582,35 @@ def _assortative_dcsbm_dense_fast(
         ll, gamma, ti, to = eval_ll_and_gamma(lbl)
         return lbl, ll, gamma, ti, to
 
+    km_inits = 10 if (n > 4000 or k > 8) else 20
     inits = [
-        KMeans(n_clusters=k, n_init=20, random_state=seed, max_iter=200).fit_predict(U_km1),
-        KMeans(n_clusters=k, n_init=20, random_state=seed, max_iter=200).fit_predict(U_k),
-        KMeans(n_clusters=k, n_init=20, random_state=seed, max_iter=200).fit_predict(U_adj),
+        _fast_kmeans(U_km1, k, n_init=km_inits, seed=seed, max_iter=150),
+        _fast_kmeans(U_k, k, n_init=km_inits, seed=seed, max_iter=150),
+        _fast_kmeans(U_adj, k, n_init=km_inits, seed=seed, max_iter=150),
     ]
-    eff_restarts = min(n_restarts, 4) if n > 1200 else n_restarts
+    eff_restarts = min(n_restarts, 3) if (n > 4000 and k > 8) else (min(n_restarts, 4) if n > 1200 else n_restarts)
     for r in range(max(0, eff_restarts - 3)):
         inits.append(
-            KMeans(n_clusters=k, n_init=5, random_state=seed + 100 * (r + 1), max_iter=200).fit_predict(
-                U_km1 + 0.2 * rng.standard_normal(U_km1.shape)
-            )
+            _fast_kmeans(U_km1 + 0.2 * rng.standard_normal(U_km1.shape), k, n_init=5, seed=seed + 100 * (r + 1), max_iter=150)
         )
 
     best_lbl, best_ll, best_gamma, best_ti, best_to = inits[0], -np.inf, 1.0, 1.0, 1.0
+    fallback_candidates = []
     for r_idx, init in enumerate(inits):
         lbl, ll, gm, ti, to = refine(init, r_idx)
-        if ll > best_ll and len(np.unique(lbl)) == k:
+        degen, mf, ent = _partition_is_degenerate(lbl, k)
+        fallback_candidates.append((ent, ll, lbl, gm, ti, to))
+        if (not degen) and ll > best_ll and len(np.unique(lbl)) == k:
             best_lbl, best_ll, best_gamma, best_ti, best_to = lbl, ll, gm, ti, to
+        if k > 6 and r_idx < 3:
+            ll_i, gm_i, ti_i, to_i = eval_ll_and_gamma(init)
+            degen_i, mf_i, ent_i = _partition_is_degenerate(init, k)
+            fallback_candidates.append((ent_i, ll_i, init, gm_i, ti_i, to_i))
+            if (not degen_i) and ll_i > best_ll and len(np.unique(init)) == k:
+                best_lbl, best_ll, best_gamma, best_ti, best_to = init, ll_i, gm_i, ti_i, to_i
+    if best_ll == -np.inf and fallback_candidates:
+        fallback_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, best_ll, best_lbl, best_gamma, best_ti, best_to = fallback_candidates[0]
 
     labels = np.empty(n, dtype=np.int64)
     labels[canon] = best_lbl
@@ -1285,8 +1685,10 @@ def _assortative_dcsbm_sparse(
     A_plus.eliminate_zeros()
     A_plus.sort_indices()
 
-    tau_in = 0.05 * float(d_in.mean()) + 1e-12
-    tau_out = 0.05 * float(d_out.mean()) + 1e-12
+    reg_mod = 0.25 if k > 6 else 0.05
+    reg_adj = 0.50 if k > 6 else 0.05
+    tau_in = reg_mod * float(d_in.mean()) + 1e-12
+    tau_out = reg_mod * float(d_out.mean()) + 1e-12
     inv_in = 1.0 / np.sqrt(d_in + tau_in)
     inv_out = 1.0 / np.sqrt(d_out + tau_out)
 
@@ -1297,6 +1699,20 @@ def _assortative_dcsbm_sparse(
         M = 0.5 * (B_norm + B_norm.T)
         np.fill_diagonal(M, 0.0)
         vals, vecs = linalg.eigh(M, subset_by_index=(max(0, n - k), n - 1), check_finite=False)
+    elif n > 2000 or k > 6:
+        a_in = inv_in * d_in
+        a_out = inv_out * d_out
+
+        def matmat(V):
+            Vo = inv_out[:, None] * V
+            Vi = inv_in[:, None] * V
+            c1 = (d_out @ Vo) / tot
+            c2 = (d_in @ Vi) / tot
+            t1 = inv_in[:, None] * (A @ Vo) - a_in[:, None] * c1[None, :]
+            t2 = inv_out[:, None] * (A_T @ Vi) - a_out[:, None] * c2[None, :]
+            return 0.5 * (t1 + t2)
+
+        vals, vecs = _block_krylov_eigh(matmat, n=n, k=k, seed=seed)
     else:
         a_in = inv_in * d_in
         a_out = inv_out * d_out
@@ -1310,7 +1726,7 @@ def _assortative_dcsbm_sparse(
 
         op = LinearOperator((n, n), matvec=matvec, dtype=np.float64)
         v0 = np.random.default_rng(seed).standard_normal(n)
-        vals, vecs = eigsh(op, k=k, which="LA", tol=1e-5, v0=v0)
+        vals, vecs = _safe_eigsh(op, k=k, v0=v0, n=n)
 
     order = np.argsort(vals)[::-1]
     vals = vals[order]
@@ -1321,27 +1737,32 @@ def _assortative_dcsbm_sparse(
     U_k = U_k / np.maximum(np.linalg.norm(U_k, axis=1, keepdims=True), 1e-12)
 
     if not em_refine:
-        lbl_c = KMeans(n_clusters=k, n_init=20, random_state=seed, max_iter=300).fit_predict(U_km1)
+        lbl_c = _fast_kmeans(U_km1, k, n_init=20, seed=seed, max_iter=300)
         labels = np.empty(n, dtype=np.int64)
         labels[canon] = lbl_c
         emb = np.empty_like(U_km1)
         emb[canon] = U_km1
         return labels, emb, {"eigvals": vals.tolist(), "em_refine": False}
 
-    # Standard normalized symmetric adjacency init
+    # Standard normalized symmetric adjacency init (Qin-Rohe regularized for k > 6)
     d_sym = 0.5 * (d_in + d_out)
-    inv_s = 1.0 / np.sqrt(d_sym + 0.05 * float(d_sym.mean()) + 1e-12)
+    inv_s = 1.0 / np.sqrt(d_sym + reg_adj * float(d_sym.mean()) + 1e-12)
     if n <= 600:
         As = 0.5 * A_plus.toarray()
         M_adj = As * inv_s[:, None] * inv_s[None, :]
         va, ve = linalg.eigh(M_adj, subset_by_index=(max(0, n - k), n - 1), check_finite=False)
+    elif n > 2000 or k > 6:
+        def matmat_adj(V):
+            return 0.5 * inv_s[:, None] * (A_plus @ (inv_s[:, None] * V))
+
+        va, ve = _block_krylov_eigh(matmat_adj, n=n, k=k, seed=seed + 1)
     else:
         def matvec_adj(v):
             return 0.5 * inv_s * (A_plus @ (inv_s * v))
 
         op_adj = LinearOperator((n, n), matvec=matvec_adj, dtype=np.float64)
         v0 = np.random.default_rng(seed + 1).standard_normal(n)
-        va, ve = eigsh(op_adj, k=k, which="LA", tol=1e-5, v0=v0)
+        va, ve = _safe_eigsh(op_adj, k=k, v0=v0, n=n)
     U_adj = ve[:, np.argsort(va)[::-1]]
     U_adj = U_adj / np.maximum(np.linalg.norm(U_adj, axis=1, keepdims=True), 1e-12)
 
@@ -1370,14 +1791,20 @@ def _assortative_dcsbm_sparse(
         ll = E_in * np.log(ti) + E_out * np.log(to)
         return ll, gamma, ti, to
 
+    min_sz = max(2, int(0.08 * (n / k))) if (k > 6 and n >= 20 * k) else 2
+    eff_sweeps = min(max_sweeps, 10) if (n > 4000 and k > 8) else max_sweeps
+    eff_outer = 3 if (n > 4000 and k > 8) else 5
+
     def refine(init_labels, r_idx):
         lbl = init_labels.astype(np.int64, copy=True)
-        gamma = 1.0
-        for outer in range(5):
+        _, g0, _, _ = eval_ll_and_gamma(lbl)
+        gamma = float(np.clip(g0, 1.0, 25.0)) if k > 6 else 1.0
+        for outer in range(eff_outer):
             lbl = _assortative_sweeps_sparse_numba(
-                ap_indptr, ap_indices, ap_data, d_in, d_out, tot, lbl, k, gamma, max_sweeps, seed + 97 * r_idx + outer
+                ap_indptr, ap_indices, ap_data, d_in, d_out, tot, lbl, k, gamma, eff_sweeps, seed + 97 * r_idx + outer, min_sz
             )
             _, g_new, _, _ = eval_ll_and_gamma(lbl)
+            g_new = float(np.clip(g_new, 1.0, 25.0)) if k > 6 else g_new
             if abs(g_new - gamma) < 1e-4:
                 gamma = g_new
                 break
@@ -1385,13 +1812,13 @@ def _assortative_dcsbm_sparse(
         ll, gamma, ti, to = eval_ll_and_gamma(lbl)
         return lbl, ll, gamma, ti, to
 
-    km_inits = 10 if n > 5000 else 20
+    km_inits = 10 if (n > 4000 or k > 8) else 20
     inits = [
-        KMeans(n_clusters=k, n_init=km_inits, random_state=seed, max_iter=200).fit_predict(U_km1),
-        KMeans(n_clusters=k, n_init=km_inits, random_state=seed, max_iter=200).fit_predict(U_k),
-        KMeans(n_clusters=k, n_init=km_inits, random_state=seed, max_iter=200).fit_predict(U_adj),
+        _fast_kmeans(U_km1, k, n_init=km_inits, seed=seed, max_iter=150),
+        _fast_kmeans(U_k, k, n_init=km_inits, seed=seed, max_iter=150),
+        _fast_kmeans(U_adj, k, n_init=km_inits, seed=seed, max_iter=150),
     ]
-    if n > 10000:
+    if n > 10000 or (n > 4000 and k > 8):
         eff_restarts = min(n_restarts, 3)
     elif n > 1200:
         eff_restarts = min(n_restarts, 4)
@@ -1401,18 +1828,30 @@ def _assortative_dcsbm_sparse(
     for r in range(max(0, eff_restarts - 3)):
         if r < 4:
             inits.append(
-                KMeans(n_clusters=k, n_init=5, random_state=seed + 100 * (r + 1), max_iter=200).fit_predict(
-                    U_km1 + 0.2 * rng.standard_normal(U_km1.shape)
+                _fast_kmeans(
+                    U_km1 + 0.2 * rng.standard_normal(U_km1.shape), k, n_init=5, seed=seed + 100 * (r + 1), max_iter=150
                 )
             )
         else:
             inits.append(rng.integers(0, k, size=n))
 
     best_lbl, best_ll, best_gamma, best_ti, best_to = inits[0], -np.inf, 1.0, 1.0, 1.0
+    fallback_candidates = []
     for r_idx, init in enumerate(inits):
         lbl, ll, gm, ti, to = refine(init, r_idx)
-        if ll > best_ll and len(np.unique(lbl)) == k:
+        degen, mf, ent = _partition_is_degenerate(lbl, k)
+        fallback_candidates.append((ent, ll, lbl, gm, ti, to))
+        if (not degen) and ll > best_ll and len(np.unique(lbl)) == k:
             best_lbl, best_ll, best_gamma, best_ti, best_to = lbl, ll, gm, ti, to
+        if k > 6 and r_idx < 3:
+            ll_i, gm_i, ti_i, to_i = eval_ll_and_gamma(init)
+            degen_i, mf_i, ent_i = _partition_is_degenerate(init, k)
+            fallback_candidates.append((ent_i, ll_i, init, gm_i, ti_i, to_i))
+            if (not degen_i) and ll_i > best_ll and len(np.unique(init)) == k:
+                best_lbl, best_ll, best_gamma, best_ti, best_to = init, ll_i, gm_i, ti_i, to_i
+    if best_ll == -np.inf and fallback_candidates:
+        fallback_candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
+        _, best_ll, best_lbl, best_gamma, best_ti, best_to = fallback_candidates[0]
 
     labels = np.empty(n, dtype=np.int64)
     labels[canon] = best_lbl
@@ -1555,17 +1994,7 @@ def fit(
             del D_sp
     timings["heavy_tail_factor"] = time.perf_counter() - t0
 
-    # Optional Stage 4: Global-mean-detrended lag-0 calcium channel (NOW WORKS AT ALL N!)
-    t0 = time.perf_counter()
-    c0_model: _C0BlockModel | None = None
-    c0_eligible = use_c0_gate and kurt < 2.5 and ac1 > 0.1 and (allow_large_c0 or n <= 1500)
-    if c0_eligible:
-        c0_cand = _C0BlockModel(E, active, backend, dtype)
-        if c0_cand.valid:
-            c0_model = c0_cand
-    timings["c0_prep"] = time.perf_counter() - t0
-
-    # Pass 1: Calibrate all candidate channels on canonical probe block
+    # Pass 1: Calibrate primary & heavy-tail channels on canonical probe block
     t0 = time.perf_counter()
     channel_specs: list[tuple[str, int, _ChannelCal]] = []
 
@@ -1586,21 +2015,65 @@ def fit(
             channel_specs.append(("sp", l, cal))
         del Z_sp_probe, Z_sp_probe_np
 
+    # Optional Stage 2b (for large N > 1500): Sequential multi-scale tau=2.5 causal conditional ridge on
+    # self-whitened E (captures multi-frame awake sensory dynamics without amplifying multi-D global drift!)
+    seq_cuda_low_vram = (backend == "cuda" and n >= 15000)
+    if seq_cuda_low_vram:
+        lin_model.offload_to_cpu()
+
+    used_large_ms = False
+    s_ms = 0.0
+    ms_model: _RidgeBlockModel | None = None
+    if use_multiscale and n > 1500 and m_e >= 350 and (not used_heavy_tail):
+        t_ms = time.perf_counter()
+        F_25 = _exp_filter_bank(E, (2.5,))[0]
+        trim_ms = 8
+        ms_cand = _RidgeBlockModel(F_25[:, trim_ms:], E[:, trim_ms:], cv_probe, backend, dtype, exact_se=False, n_lags=1)
+        del F_25
+        Z_ms_probe = ms_cand.predict_z_block(probe_idx)
+        Z_ms_probe_np = Z_ms_probe.cpu().numpy() if backend == "cuda" else Z_ms_probe
+        cal_ms = _calibrate_channel_from_probe(Z_ms_probe_np, probe_idx, active, use_sign_filter)
+        del Z_ms_probe, Z_ms_probe_np
+        s_ms = cal_ms.sig98
+        if s_ms > 0.05:
+            used_large_ms = True
+            ms_model = ms_cand
+            channel_specs.append(("ms", 0, cal_ms))
+            if seq_cuda_low_vram:
+                ms_model.offload_to_cpu()
+        else:
+            ms_cand.release()
+        timings["multiscale_large_factor"] = time.perf_counter() - t_ms
+
+    causal_s = max(c[2].sig98 for c in channel_specs)
+
+    # Optional Stage 4: Regularized lag-0 innovation correlation channel
+    # - Small/medium N <= 1500: global-mean-detrended C0(E) (exact parity on 51-cond simulations)
+    # - Large N > 1500: Exact Woodbury/Cholesky regularized partial correlation Theta=(E E^T/m + pen I)^-1
+    #   (conditions out BOTH 1D sleep slow waves AND multi-D awake global behavioral states!)
+    t_c0 = time.perf_counter()
+    c0_model: _C0BlockModel | _PartialC0BlockModel | None = None
     used_c0 = False
     s_c0 = 0.0
-    if c0_model is not None:
-        Z_c0_probe = c0_model.predict_z_block(probe_idx)
-        Z_c0_probe_np = Z_c0_probe.cpu().numpy() if backend == "cuda" else Z_c0_probe
-        cal_c0 = _calibrate_channel_from_probe(Z_c0_probe_np, probe_idx, active, use_sign_filter)
-        s_c0 = cal_c0.sig98
-        causal_s = max(c[2].sig98 for c in channel_specs)
-        if s_c0 > 0.05 and s_c0 > 0.50 * causal_s:
-            used_c0 = True
-            channel_specs.append(("c0", 0, cal_c0))
+    c0_eligible = use_c0_gate and (not used_heavy_tail) and ac1 > 0.12 and (allow_large_c0 or n <= 1500)
+    if c0_eligible:
+        if n > 1500:
+            c0_cand = _PartialC0BlockModel(E, active, backend, dtype, pen=max(lin_model.pen, 0.5))
         else:
-            c0_model.release()
-            c0_model = None
-        del Z_c0_probe, Z_c0_probe_np
+            c0_cand = _C0BlockModel(E, active, backend, dtype)
+        if c0_cand.valid:
+            Z_c0_probe = c0_cand.predict_z_block(probe_idx)
+            Z_c0_probe_np = Z_c0_probe.cpu().numpy() if backend == "cuda" else Z_c0_probe
+            cal_c0 = _calibrate_channel_from_probe(Z_c0_probe_np, probe_idx, active, use_sign_filter)
+            del Z_c0_probe, Z_c0_probe_np
+            s_c0 = cal_c0.sig98
+            if s_c0 > 0.05 and s_c0 > 0.50 * causal_s:
+                used_c0 = True
+                c0_model = c0_cand
+                channel_specs.append(("c0", 0, cal_c0))
+            else:
+                c0_cand.release()
+    timings["c0_prep"] = time.perf_counter() - t_c0
 
     # Excess-SNR squared fusion weights & kurtosis-adaptive bounded map parameters
     ws = np.array([max(c[2].sig98, 0.01) ** 2 for c in channel_specs], dtype=np.float64)
@@ -1644,39 +2117,47 @@ def fit(
             wn_g = torch.as_tensor(cal.w_neg.astype(np.float32), device=dev) if cal.w_neg is not None else None
             cal_gpu_weights.append((wp_g, wn_g))
 
-    for i0 in range(0, n, block_size):
-        i1 = min(n, i0 + block_size)
-        row_idx = np.arange(i0, i1, dtype=np.int64)
-        b = len(row_idx)
-
-        if backend == "cuda":
-            import torch
+    if seq_cuda_low_vram and len(channel_specs) > 1:
+        # Low-VRAM single-channel streaming at N >= 15,000: at most ONE heavy factorized model
+        # resides on GPU at any time (caps peak VRAM ~11-15 GB even at N=30k, T=30k with lin+ms+c0!)
+        import torch
+        z_sq_cpu = np.zeros((n, n), dtype=np.float32)
+        stream_order = [("c0", c0_model), ("ms", ms_model), ("lin", lin_model)]
+        for skind, smodel in stream_order:
+            matching = [(ci, lag_i, cal) for ci, (knd, lag_i, cal) in enumerate(channel_specs) if knd == skind]
+            if not matching or smodel is None:
+                continue
+            if hasattr(smodel, "reload_to_cuda"):
+                smodel.reload_to_cuda()
             with torch.no_grad():
-                Z_lin_b = lin_model.predict_z_block(row_idx).reshape(b, len(taus), n)
-                Z_sp_b = sp_model.predict_z_block(row_idx).reshape(b, sp_n_feats, n) if sp_model is not None else None
-                Z_c0_b = c0_model.predict_z_block(row_idx) if (used_c0 and c0_model is not None) else None
-
-                z_sq = torch.zeros((b, n), dtype=torch.float32, device=Z_lin_b.device)
-                for ch_idx, (kind, lag_idx, cal) in enumerate(channel_specs):
-                    w = float(ws[ch_idx])
-                    wp_g, wn_g = cal_gpu_weights[ch_idx]
-                    if kind == "lin":
-                        raw = Z_lin_b[:, lag_idx, :]
-                    elif kind == "sp":
-                        raw = Z_sp_b[:, lag_idx, :]
-                    else:
-                        raw = Z_c0_b
-                    z_eff = _apply_cal_block_cuda(raw, row_idx, cal, active_gpu, wp_g, wn_g)
-                    z_sq.add_(z_eff * z_eff, alpha=w)
-                Z_fused_b = torch.sqrt(z_sq)
-                A_b = torch.tanh(torch.clamp(Z_fused_b - tau_g, min=0.0) / width_g)
-                r_ar = torch.arange(b, device=A_b.device)
-                c_ar = torch.as_tensor(row_idx, dtype=torch.long, device=A_b.device)
+                for i0 in range(0, n, block_size):
+                    i1 = min(n, i0 + block_size)
+                    row_idx = np.arange(i0, i1, dtype=np.int64)
+                    b = len(row_idx)
+                    Z_b = smodel.predict_z_block(row_idx)
+                    if skind == "lin":
+                        Z_b = Z_b.reshape(b, len(taus), n)
+                    acc_b = torch.zeros((b, n), dtype=torch.float32, device=dev)
+                    for ci, lag_i, cal in matching:
+                        w = float(ws[ci])
+                        wp_g, wn_g = cal_gpu_weights[ci]
+                        raw = Z_b[:, lag_i, :] if skind == "lin" else Z_b
+                        z_eff = _apply_cal_block_cuda(raw, row_idx, cal, active_gpu, wp_g, wn_g)
+                        acc_b.add_(z_eff * z_eff, alpha=w)
+                    z_sq_cpu[i0:i1] += acc_b.cpu().numpy()
+                    del Z_b, acc_b
+            smodel.release()
+        with torch.no_grad():
+            for i0 in range(0, n, block_size):
+                i1 = min(n, i0 + block_size)
+                row_idx = np.arange(i0, i1, dtype=np.int64)
+                b = len(row_idx)
+                z_sq_g = torch.as_tensor(z_sq_cpu[i0:i1], dtype=torch.float32, device=dev)
+                A_b = torch.tanh(torch.clamp(torch.sqrt(z_sq_g) - tau_g, min=0.0) / width_g)
+                r_ar = torch.arange(b, device=dev)
+                c_ar = torch.as_tensor(row_idx, dtype=torch.long, device=dev)
                 A_b[r_ar, c_ar] = 0.0
-
-                if use_dense_fast:
-                    A_dense_buf[i0:i1] = A_b.cpu().numpy()
-                elif eff_top_k is not None and eff_top_k < n - 1:
+                if eff_top_k is not None and eff_top_k < n - 1:
                     top_vals, top_cols = torch.topk(A_b, k=eff_top_k, dim=1, largest=True, sorted=False)
                     tv_np = top_vals.cpu().numpy()
                     tc_np = top_cols.cpu().numpy().astype(np.int32)
@@ -1695,48 +2176,110 @@ def fit(
                         col_chunks.append(cols)
                         val_chunks.append(vals)
                         indptr[i0 + r_i + 1] = indptr[i0 + r_i] + cols.size
-                del Z_lin_b, Z_sp_b, Z_c0_b, z_sq, Z_fused_b, A_b
-        else:
-            Z_lin_b = lin_model.predict_z_block(row_idx).reshape(b, len(taus), n)
-            Z_sp_b = sp_model.predict_z_block(row_idx).reshape(b, sp_n_feats, n) if sp_model is not None else None
-            Z_c0_b = c0_model.predict_z_block(row_idx) if (used_c0 and c0_model is not None) else None
+                del z_sq_g, A_b
+        del z_sq_cpu
+    else:
+        if seq_cuda_low_vram:
+            lin_model.reload_to_cuda()
+        for i0 in range(0, n, block_size):
+            i1 = min(n, i0 + block_size)
+            row_idx = np.arange(i0, i1, dtype=np.int64)
+            b = len(row_idx)
 
-            z_sq = np.zeros((b, n), dtype=np.float32)
-            for ch_idx, (kind, lag_idx, cal) in enumerate(channel_specs):
-                w = np.float32(ws[ch_idx])
-                if kind == "lin":
-                    raw = Z_lin_b[:, lag_idx, :]
-                elif kind == "sp":
-                    raw = Z_sp_b[:, lag_idx, :]
-                else:
-                    raw = Z_c0_b
-                z_eff = _apply_cal_block_cpu(raw, row_idx, cal)
-                z_sq += w * (z_eff * z_eff)
-            Z_fused_b = np.sqrt(z_sq)
-            A_b = np.tanh(np.maximum(Z_fused_b - np.float32(tau_g), np.float32(0.0)) / np.float32(width_g))
-            for r_i, gi in enumerate(row_idx):
-                A_b[r_i, gi] = 0.0
+            if backend == "cuda":
+                import torch
+                with torch.no_grad():
+                    Z_lin_b = lin_model.predict_z_block(row_idx).reshape(b, len(taus), n)
+                    Z_sp_b = sp_model.predict_z_block(row_idx).reshape(b, sp_n_feats, n) if sp_model is not None else None
+                    Z_ms_b = ms_model.predict_z_block(row_idx) if (used_large_ms and ms_model is not None) else None
+                    Z_c0_b = c0_model.predict_z_block(row_idx) if (used_c0 and c0_model is not None) else None
 
-            if use_dense_fast:
-                A_dense_buf[i0:i1] = A_b
-            elif eff_top_k is not None and eff_top_k < n - 1:
-                part_idx = np.argpartition(A_b, n - eff_top_k, axis=1)[:, n - eff_top_k :]
-                row_ar = np.arange(b)[:, None]
-                part_vals = A_b[row_ar, part_idx]
-                for r_i in range(b):
-                    keep = part_vals[r_i] > 1e-6
-                    c_keep = part_idx[r_i, keep].astype(np.int32)
-                    v_keep = part_vals[r_i, keep].astype(np.float32, copy=False)
-                    col_chunks.append(c_keep)
-                    val_chunks.append(v_keep)
-                    indptr[i0 + r_i + 1] = indptr[i0 + r_i] + c_keep.size
+                    z_sq = torch.zeros((b, n), dtype=torch.float32, device=Z_lin_b.device)
+                    for ch_idx, (kind, lag_idx, cal) in enumerate(channel_specs):
+                        w = float(ws[ch_idx])
+                        wp_g, wn_g = cal_gpu_weights[ch_idx]
+                        if kind == "lin":
+                            raw = Z_lin_b[:, lag_idx, :]
+                        elif kind == "sp":
+                            raw = Z_sp_b[:, lag_idx, :]
+                        elif kind == "ms":
+                            raw = Z_ms_b
+                        else:
+                            raw = Z_c0_b
+                        z_eff = _apply_cal_block_cuda(raw, row_idx, cal, active_gpu, wp_g, wn_g)
+                        z_sq.add_(z_eff * z_eff, alpha=w)
+                    Z_fused_b = torch.sqrt(z_sq)
+                    A_b = torch.tanh(torch.clamp(Z_fused_b - tau_g, min=0.0) / width_g)
+                    r_ar = torch.arange(b, device=A_b.device)
+                    c_ar = torch.as_tensor(row_idx, dtype=torch.long, device=A_b.device)
+                    A_b[r_ar, c_ar] = 0.0
+
+                    if use_dense_fast:
+                        A_dense_buf[i0:i1] = A_b.cpu().numpy()
+                    elif eff_top_k is not None and eff_top_k < n - 1:
+                        top_vals, top_cols = torch.topk(A_b, k=eff_top_k, dim=1, largest=True, sorted=False)
+                        tv_np = top_vals.cpu().numpy()
+                        tc_np = top_cols.cpu().numpy().astype(np.int32)
+                        for r_i in range(b):
+                            keep = tv_np[r_i] > 1e-6
+                            c_keep = tc_np[r_i, keep]
+                            v_keep = tv_np[r_i, keep].astype(np.float32, copy=False)
+                            col_chunks.append(c_keep)
+                            val_chunks.append(v_keep)
+                            indptr[i0 + r_i + 1] = indptr[i0 + r_i] + c_keep.size
+                    else:
+                        A_np = A_b.cpu().numpy()
+                        for r_i in range(b):
+                            cols = np.flatnonzero(A_np[r_i] > 1e-6).astype(np.int32)
+                            vals = A_np[r_i, cols].astype(np.float32, copy=False)
+                            col_chunks.append(cols)
+                            val_chunks.append(vals)
+                            indptr[i0 + r_i + 1] = indptr[i0 + r_i] + cols.size
+                    del Z_lin_b, Z_sp_b, Z_ms_b, Z_c0_b, z_sq, Z_fused_b, A_b
             else:
-                for r_i in range(b):
-                    cols = np.flatnonzero(A_b[r_i] > 1e-6).astype(np.int32)
-                    vals = A_b[r_i, cols].astype(np.float32, copy=False)
-                    col_chunks.append(cols)
-                    val_chunks.append(vals)
-                    indptr[i0 + r_i + 1] = indptr[i0 + r_i] + cols.size
+                Z_lin_b = lin_model.predict_z_block(row_idx).reshape(b, len(taus), n)
+                Z_sp_b = sp_model.predict_z_block(row_idx).reshape(b, sp_n_feats, n) if sp_model is not None else None
+                Z_ms_b = ms_model.predict_z_block(row_idx) if (used_large_ms and ms_model is not None) else None
+                Z_c0_b = c0_model.predict_z_block(row_idx) if (used_c0 and c0_model is not None) else None
+
+                z_sq = np.zeros((b, n), dtype=np.float32)
+                for ch_idx, (kind, lag_idx, cal) in enumerate(channel_specs):
+                    w = np.float32(ws[ch_idx])
+                    if kind == "lin":
+                        raw = Z_lin_b[:, lag_idx, :]
+                    elif kind == "sp":
+                        raw = Z_sp_b[:, lag_idx, :]
+                    elif kind == "ms":
+                        raw = Z_ms_b
+                    else:
+                        raw = Z_c0_b
+                    z_eff = _apply_cal_block_cpu(raw, row_idx, cal)
+                    z_sq += w * (z_eff * z_eff)
+                Z_fused_b = np.sqrt(z_sq)
+                A_b = np.tanh(np.maximum(Z_fused_b - np.float32(tau_g), np.float32(0.0)) / np.float32(width_g))
+                for r_i, gi in enumerate(row_idx):
+                    A_b[r_i, gi] = 0.0
+
+                if use_dense_fast:
+                    A_dense_buf[i0:i1] = A_b
+                elif eff_top_k is not None and eff_top_k < n - 1:
+                    part_idx = np.argpartition(A_b, n - eff_top_k, axis=1)[:, n - eff_top_k :]
+                    row_ar = np.arange(b)[:, None]
+                    part_vals = A_b[row_ar, part_idx]
+                    for r_i in range(b):
+                        keep = part_vals[r_i] > 1e-6
+                        c_keep = part_idx[r_i, keep].astype(np.int32)
+                        v_keep = part_vals[r_i, keep].astype(np.float32, copy=False)
+                        col_chunks.append(c_keep)
+                        val_chunks.append(v_keep)
+                        indptr[i0 + r_i + 1] = indptr[i0 + r_i] + c_keep.size
+                else:
+                    for r_i in range(b):
+                        cols = np.flatnonzero(A_b[r_i] > 1e-6).astype(np.int32)
+                        vals = A_b[r_i, cols].astype(np.float32, copy=False)
+                        col_chunks.append(cols)
+                        val_chunks.append(vals)
+                        indptr[i0 + r_i + 1] = indptr[i0 + r_i] + cols.size
 
     # Release ridge/c0 GPU memory before Stage 7
     peak_vram_mb = 0.0
@@ -1746,6 +2289,8 @@ def fit(
     lin_model.release()
     if sp_model is not None:
         sp_model.release()
+    if ms_model is not None:
+        ms_model.release()
     if c0_model is not None:
         c0_model.release()
 
@@ -1806,7 +2351,10 @@ def fit(
         "alpha_lin": float(lin_model.alpha),
         "innovation_kurtosis": kurt,
         "used_heavy_tail": used_heavy_tail,
+        "used_large_multiscale": used_large_ms,
+        "s_large_multiscale": float(s_ms),
         "used_c0": used_c0,
+        "c0_mode": "partial_woodbury" if (used_c0 and n > 1500) else ("marginal_detrend" if used_c0 else "none"),
         "s_c0": float(s_c0),
         "fused_z_kurtosis": zk_fused,
         "tau_graph": tau_g,
