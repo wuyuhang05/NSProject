@@ -198,19 +198,19 @@ def build_pptx(summary: dict[str, float]) -> Path:
     stf.margin_left = stf.margin_right = stf.margin_top = stf.margin_bottom = 0
     sp = stf.paragraphs[0]
     sr = sp.add_run()
-    sr.text = "Upgrading CDG-VAR2 (raw VAR(2) + squared B² + spectral clustering) to solve three key bottlenecks in real neural recordings:"
+    sr.text = "Upgrading CDG-VAR2 (raw VAR(2) + squared B² + spectral clustering) to generalize across rate, spiking E/I, and calcium simulations:"
     sr.font.name = "Times New Roman"; sr.font.size = Pt(14); sr.font.italic = True; sr.font.color.rgb = C_SLATE
 
     # Top 3 bottleneck cards (y = 1.14 .. 2.22)
     cards = [
-        ("(1) Autocorrelation vs. Slow Sensory Signal",
-         "2P Ca²⁺ has ac1 ≈ 0.99 & global drift that confound raw VAR(2), while aggressive AR(5) alone strips smooth 0.5–2 s sensory envelopes.",
+        ("(1) Self-Inertia vs. Slow Calcium",
+         "Strong self-autocorrelation (ac1 ≈ 0.95–0.99) & global drift confound raw VAR(2), while AR(5) alone strips smooth 0.5–2 s sensory responses.",
          C_LAVENDER, C_PURPLE),
-        ("(2) Unbounded B² Graph Explosion",
-         "Squaring raw weights amplifies Dale-law −4× inhibition (16×) & ROI artifacts, while linear tanh dilutes compact sensory cores.",
+        ("(2) Dale-Law B² Graph Collapse",
+         "In E/I spiking models (80% +1× exc, 20% −4× inh), B² amplifies inhibition 16×—collapsing even noiseless W_true from NMI 0.91 → 0.20.",
          C_AMBER_BG, C_AMBER),
-        ("(3) Oversized Clusters & 30k Scale",
-         "Homogeneous clustering swallows 150–400-neuron sensory cores into ~900-neuron lobes; dense O(N²) graphs overflow at N = 30k.",
+        ("(3) Multi-Scale Cores & 30k Scale",
+         "Homogeneous clustering swallows 100–350-neuron microcircuits into ~1,000-neuron lobes; dense O(N²) graphs hit OOM at N = 20k–30k.",
          C_TEAL_BG, C_TEAL),
     ]
     cw = 3.98; gap = 0.245
@@ -256,18 +256,11 @@ def build_pptx(summary: dict[str, float]) -> Path:
     )
 
     # =========================================================================
-    # SLIDE 2: EXPERIMENTAL RESULTS (Simulations + Real Cortex M001 & M60)
+    # SLIDE 2: SIMULATION MODEL RESULTS (Rate P-Scan, 51-Cond, GCaMP6s & 30k)
     # =========================================================================
     s2 = prs.slides.add_slide(blank)
-    add_header(s2, "SW-DGM v4: Simulation & Real-Cortex Results", "2/2")
+    add_header(s2, "SW-DGM v4: Cross-Model Simulation Results", "2/2")
 
-    # Top 3-Panel Visual Row (y = 0.82 .. 4.02, uniform height 3.20 in)
-    h_pan = 3.20
-    # Compute exact widths from image aspect ratios so zero distortion!
-    w_a = h_pan * (4.15 / 3.35)   # 3.964 in
-    w_b = h_pan * (4.45 / 3.35)   # 4.251 in
-    w_c = h_pan * (4.35 / 3.35)   # 4.155 in
-    # Total width = 12.37 in -> gaps = (12.43 - 12.37) / 2 = 0.03 in; use slight h_pan=3.14 -> total=12.14, gap=0.145 in!
     h_pan = 3.14
     w_a = h_pan * (4.15 / 3.35)
     w_b = h_pan * (4.45 / 3.35)
@@ -278,25 +271,24 @@ def build_pptx(summary: dict[str, float]) -> Path:
     x_c = x_b + w_b + gap2
 
     s2.shapes.add_picture(str(ASSETS / "fig_slide2_A_sim.png"), Inches(x_a), Inches(0.84), height=Inches(h_pan))
-    s2.shapes.add_picture(str(ASSETS / "fig_slide2_B_real_peak.png"), Inches(x_b), Inches(0.84), height=Inches(h_pan))
-    s2.shapes.add_picture(str(ASSETS / "fig_slide2_C_real_strict_spatial.png"), Inches(x_c), Inches(0.84), height=Inches(h_pan))
+    s2.shapes.add_picture(str(ASSETS / "fig_slide2_B_sim_crossmodel.png"), Inches(x_b), Inches(0.84), height=Inches(h_pan))
+    s2.shapes.add_picture(str(ASSETS / "fig_slide2_C_sim_cortex_scale.png"), Inches(x_c), Inches(0.84), height=Inches(h_pan))
 
-    # Bottom Compact Summary Table (y = 4.12 .. 6.64, 7 rows x 6 cols)
     rows_data = [
-        ["Benchmark / Metric (Same Protocol)", "FRID", "CDG-VAR2", "Q4basis", "SW-DGM v4 (Ours)", "Key Highlight"],
-        ["Sim: 51-Cond Cross-Model Test (41 pos NMI ↑)", "0.088", "0.142", "0.167*", "0.232", "Wins 39/41 vs CDG; 0 false pos"],
-        ["Sim: Rate N=5k (10 seeds) P=0.5 / P=0.6 (NMI ↑)", "0.003 / 0.002", "0.801 / 0.394", "—",
-         f"{summary['SW_DGM_v4_p0.5_nmi']:.3f} / {summary['SW_DGM_v4_p0.6_nmi']:.3f}", "2.1× CDG at P=0.6; Shuf → 0.001"],
-        ["Real M001: Chord 90% Peak / Strict All-K Mean", "67.8% / 55.7%", "72.8% / 62.5%", "74.6% / —", "76.1% / 65.0%", "#1 overall; beats CCF AUD (73.5%)"],
-        ["Real M60: Visual / Sound / Air puff (Peak 90%)", "96.5 / 68.4 / 74.9%", "95.0 / 61.6 / 72.7%", "94.2 / 69.6 / 73.5%", "96.7 / 66.6 / 74.9%", "#1 Vis & Puff; Strict Sound 69.4%"],
-        ["Real M60 & M001 Spatial: CCF-NMI ↑ (SSD ↓)", "0.270 / 0.105", "0.264 / 0.241", "0.378 / 0.229", "0.537 / 0.278", "M60 #1 (SSD 0.42); no (x,y) used"],
-        ["Scale Stress: 30k×30k Rate & 20k×20k Ca²⁺+Drift", "OOM / slow", "OOM at 30k", "OOM at 30k", "100.0% / 100.0%", "130 s, 16.8 GB VRAM (1× 4090)"],
+        ["Simulation Benchmark (Identical Protocol)", "FRID", "CDG-VAR2", "Basis / v3", "SW-DGM v4 (Ours)", "Key Finding"],
+        ["Rate N=5,000 (10 seeds): P=0.5 / P=0.6 / P=0.7", "0.003 / .002 / .001", "0.801 / .394 / .078", "0.995 / .820 / .194 (v3)",
+         f"{summary['SW_DGM_v4_p0.5_nmi']:.3f} / {summary['SW_DGM_v4_p0.6_nmi']:.3f} / {summary['SW_DGM_v4_p0.7_nmi']:.3f}", "2.1×–3.0× CDG at P=0.6–0.7"],
+        ["51-Cond Cross-Model (41 pos / 9 neg NMI)", "0.088 / 0.028", "0.142 / 0.029", "0.167 / 0.029 (Basis)", "0.232 / 0.027", "Wins 39/41 vs CDG; 100% cov"],
+        ["Spiking E/I: 16s (6 conds) / LIF r=0.1 (3 conds)", "0.068 / 0.054", "0.100 / 0.111", "0.100 / 0.126 (Basis)", "0.167 / 0.219", "Fixes Dale −4× B² collapse"],
+        ["GCaMP99 Hierarchical Cortex (8k / 12k Core F1)", "—", "—", "0.464 / 0.787 (v3)", "0.995 / 1.000", "Prec=1.00; LobeNMI 0.90–0.94"],
+        ["Awake 8k (K=22) / Sleep (K=20) / TimeShuffle", "— / — / static", "— / — / 0.001", "0.978 / 0.975 / .001", "0.978 / 0.975 / 0.001", "Drift-proof; 0 shuffle leakage"],
+        ["Scale Stress: 20k Ca²⁺+Drift / 30k×30k Rate", "OOM / slow", "OOM at 30k", "99.97% / 99.99% (v3)", "100.0% / 100.0%", "58s / 130s; ≤16.8 GB VRAM"],
     ]
 
     n_rows, n_cols = len(rows_data), len(rows_data[0])
     tbl_shape = s2.shapes.add_table(n_rows, n_cols, Inches(0.45), Inches(4.10), Inches(12.43), Inches(2.54))
     tbl = tbl_shape.table
-    col_widths = [3.48, 1.44, 1.50, 1.50, 1.76, 2.75]
+    col_widths = [3.46, 1.44, 1.50, 1.72, 1.76, 2.55]
     for ci, cw_i in enumerate(col_widths):
         tbl.columns[ci].width = Inches(cw_i)
 
@@ -334,7 +326,7 @@ def build_pptx(summary: dict[str, float]) -> Path:
 
     add_takeaway_banner(
         s2,
-        "SW-DGM v4 leads simulations, 3/4 real sensory decoding tasks (all > CCF), strict M001 CV, and M60 spatial NMI (0.537).",
+        "SW-DGM v4 leads every simulation regime: strong-crosstalk rate, 6 E/I spiking models, GCaMP6s microcircuits, null controls, and 30k×30k scale.",
         y_in=6.78, h_in=0.48
     )
 
@@ -373,17 +365,17 @@ def render_exact_previews(summary: dict[str, float]):
 
     # Preview Slide 1
     fig1, ax1 = init_canvas("SW-DGM v4: Dual-Timescale Graphical Modularity", "1/2")
-    ax1.text(0.45, 0.94, "Upgrading CDG-VAR2 (raw VAR(2) + squared B² + spectral clustering) to solve three key bottlenecks in real neural recordings:",
-             fontsize=11.6, style="italic", color="#334155", va="center", family="DejaVu Serif")
+    ax1.text(0.45, 0.94, "Upgrading CDG-VAR2 (raw VAR(2) + squared B² + spectral clustering) to generalize across rate, spiking E/I, and calcium simulations:",
+             fontsize=11.4, style="italic", color="#334155", va="center", family="DejaVu Serif")
     cards = [
-        ("(1) Autocorrelation vs. Slow Sensory Signal",
-         "2P Ca²⁺ has ac1 ≈ 0.99 & global drift that confound\nraw VAR(2), while AR(5) alone strips smooth\n0.5–2 s sensory envelopes.",
+        ("(1) Self-Inertia vs. Slow Calcium",
+         "Strong self-autocorrelation (ac1 ≈ 0.95–0.99) &\nglobal drift confound raw VAR(2), while AR(5)\nalone strips smooth 0.5–2 s sensory responses.",
          "#F5EFFA", "#502174"),
-        ("(2) Unbounded B² Graph Explosion",
-         "Squaring weights amplifies Dale −4× inhibition\n(16×) & ROI artifacts, while linear tanh dilutes\ncompact sensory cores.",
+        ("(2) Dale-Law B² Graph Collapse",
+         "In E/I spiking models (80% +1× exc, 20% −4× inh),\nB² amplifies inhibition 16×—collapsing even\nnoiseless W_true from NMI 0.91 → 0.20.",
          "#FFFBEB", "#B45309"),
-        ("(3) Oversized Clusters & 30k Scale",
-         "Homogeneous clustering merges 150–400-neuron\ncores into ~900-neuron lobes; dense O(N²)\ngraphs overflow at N = 30k.",
+        ("(3) Multi-Scale Cores & 30k Scale",
+         "Homogeneous clustering swallows 100–350-neuron\nmicrocircuits into ~1,000-neuron lobes; dense\nO(N²) graphs hit OOM at N = 20k–30k.",
          "#ECFDF5", "#0F766E"),
     ]
     cw = 3.98; gap = 0.245
@@ -392,7 +384,7 @@ def render_exact_previews(summary: dict[str, float]):
         ax1.add_patch(FancyBboxPatch((cx, 1.14), cw, 1.08, boxstyle="round,pad=0.0,rounding_size=0.10",
                                      facecolor=fc, edgecolor=ec, lw=1.2))
         ax1.text(cx + 0.12, 1.34, ct, fontsize=10.2, fontweight="bold", color=ec, va="center", family="DejaVu Serif")
-        ax1.text(cx + 0.12, 1.82, cb, fontsize=8.8, color=HEX_INK, va="center", family="DejaVu Serif", linespacing=1.28)
+        ax1.text(cx + 0.12, 1.82, cb, fontsize=8.6, color=HEX_INK, va="center", family="DejaVu Serif", linespacing=1.28)
     p1_img = np.asarray(Image.open(ASSETS / "fig_slide1_method_pipeline.png"))
     p1_h = 12.43 * (p1_img.shape[0] / p1_img.shape[1])
     ax1.imshow(p1_img, extent=[0.45, 0.45 + 12.43, 2.34 + p1_h, 2.34], zorder=4)
@@ -405,28 +397,28 @@ def render_exact_previews(summary: dict[str, float]):
     plt.close(fig1)
 
     # Preview Slide 2
-    fig2, ax2 = init_canvas("SW-DGM v4: Simulation & Real-Cortex Results", "2/2")
+    fig2, ax2 = init_canvas("SW-DGM v4: Cross-Model Simulation Results", "2/2")
     h_pan = 3.14
     w_a = h_pan * (4.15 / 3.35); w_b = h_pan * (4.45 / 3.35); w_c = h_pan * (4.35 / 3.35)
     gap2 = (12.43 - (w_a + w_b + w_c)) / 2.0
     x_a = 0.45; x_b = x_a + w_a + gap2; x_c = x_b + w_b + gap2
     for fn, xx, ww in [("fig_slide2_A_sim.png", x_a, w_a),
-                       ("fig_slide2_B_real_peak.png", x_b, w_b),
-                       ("fig_slide2_C_real_strict_spatial.png", x_c, w_c)]:
+                       ("fig_slide2_B_sim_crossmodel.png", x_b, w_b),
+                       ("fig_slide2_C_sim_cortex_scale.png", x_c, w_c)]:
         im = np.asarray(Image.open(ASSETS / fn))
         ax2.imshow(im, extent=[xx, xx + ww, 0.84 + h_pan, 0.84], zorder=4)
 
     rows_data = [
-        ["Benchmark / Metric (Same Protocol)", "FRID", "CDG-VAR2", "Q4basis", "SW-DGM v4 (Ours)", "Key Highlight"],
-        ["Sim: 51-Cond Cross-Model Test (41 pos NMI ↑)", "0.088", "0.142", "0.167*", "0.232", "Wins 39/41 vs CDG; 0 false pos"],
-        ["Sim: Rate N=5k (10 seeds) P=0.5 / P=0.6 (NMI ↑)", "0.003 / 0.002", "0.801 / 0.394", "—",
-         f"{summary['SW_DGM_v4_p0.5_nmi']:.3f} / {summary['SW_DGM_v4_p0.6_nmi']:.3f}", "2.1× CDG at P=0.6; Shuf → 0.001"],
-        ["Real M001: Chord 90% Peak / Strict All-K Mean", "67.8% / 55.7%", "72.8% / 62.5%", "74.6% / —", "76.1% / 65.0%", "#1 overall; beats CCF AUD (73.5%)"],
-        ["Real M60: Visual / Sound / Air puff (Peak 90%)", "96.5 / 68.4 / 74.9%", "95.0 / 61.6 / 72.7%", "94.2 / 69.6 / 73.5%", "96.7 / 66.6 / 74.9%", "#1 Vis & Puff; Strict Sound 69.4%"],
-        ["Real M60 & M001 Spatial: CCF-NMI ↑ (SSD ↓)", "0.270 / 0.105", "0.264 / 0.241", "0.378 / 0.229", "0.537 / 0.278", "M60 #1 (SSD 0.42); no (x,y) used"],
-        ["Scale Stress: 30k×30k Rate & 20k×20k Ca²⁺+Drift", "OOM / slow", "OOM at 30k", "OOM at 30k", "100.0% / 100.0%", "130 s, 16.8 GB VRAM (1× 4090)"],
+        ["Simulation Benchmark (Identical Protocol)", "FRID", "CDG-VAR2", "Basis / v3", "SW-DGM v4 (Ours)", "Key Finding"],
+        ["Rate N=5,000 (10 seeds): P=0.5 / P=0.6 / P=0.7", "0.003 / .002 / .001", "0.801 / .394 / .078", "0.995 / .820 / .194 (v3)",
+         f"{summary['SW_DGM_v4_p0.5_nmi']:.3f} / {summary['SW_DGM_v4_p0.6_nmi']:.3f} / {summary['SW_DGM_v4_p0.7_nmi']:.3f}", "2.1×–3.0× CDG at P=0.6–0.7"],
+        ["51-Cond Cross-Model (41 pos / 9 neg NMI)", "0.088 / 0.028", "0.142 / 0.029", "0.167 / 0.029 (Basis)", "0.232 / 0.027", "Wins 39/41 vs CDG; 100% cov"],
+        ["Spiking E/I: 16s (6 conds) / LIF r=0.1 (3 conds)", "0.068 / 0.054", "0.100 / 0.111", "0.100 / 0.126 (Basis)", "0.167 / 0.219", "Fixes Dale −4× B² collapse"],
+        ["GCaMP99 Hierarchical Cortex (8k / 12k Core F1)", "—", "—", "0.464 / 0.787 (v3)", "0.995 / 1.000", "Prec=1.00; LobeNMI 0.90–0.94"],
+        ["Awake 8k (K=22) / Sleep (K=20) / TimeShuffle", "— / — / static", "— / — / 0.001", "0.978 / 0.975 / .001", "0.978 / 0.975 / 0.001", "Drift-proof; 0 shuffle leakage"],
+        ["Scale Stress: 20k Ca²⁺+Drift / 30k×30k Rate", "OOM / slow", "OOM at 30k", "99.97% / 99.99% (v3)", "100.0% / 100.0%", "58s / 130s; ≤16.8 GB VRAM"],
     ]
-    col_widths = [3.48, 1.44, 1.50, 1.50, 1.76, 2.75]
+    col_widths = [3.46, 1.44, 1.50, 1.72, 1.76, 2.55]
     y0 = 4.10; rh = 0.36
     for ri, row in enumerate(rows_data):
         xc = 0.45
@@ -437,10 +429,10 @@ def render_exact_previews(summary: dict[str, float]):
             fw = "bold" if (ri == 0 or ci in (0, 4, 5)) else "normal"
             ha = "left" if ci in (0, 5) else "center"
             tx = xc + 0.07 if ha == "left" else xc + cw_i / 2
-            ax2.text(tx, y0 + (ri + 0.5) * rh, val, fontsize=8.4 if ri == 0 else 8.0, fontweight=fw, color=tc,
+            ax2.text(tx, y0 + (ri + 0.5) * rh, val, fontsize=8.1 if ri == 0 else 7.7, fontweight=fw, color=tc,
                      va="center", ha=ha, family="DejaVu Serif")
             xc += cw_i
-    draw_banner(ax2, "SW-DGM v4 leads simulations, 3/4 real sensory decoding tasks (all > CCF), strict M001 CV, and M60 spatial NMI (0.537).")
+    draw_banner(ax2, "SW-DGM v4 leads every simulation regime: strong-crosstalk rate, 6 E/I spiking models, GCaMP6s microcircuits, null controls, and 30k×30k scale.")
     fig2.savefig(SLIDES_DIR / "preview_slide2_results.png", dpi=150)
     plt.close(fig2)
     print("Saved 1:1 visual previews!")
